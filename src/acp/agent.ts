@@ -52,6 +52,7 @@ import { existsSync, readFileSync, realpathSync, readdirSync, statSync, unlinkSy
 import type { AvailableCommand } from '@agentclientprotocol/sdk'
 import { join, dirname, basename } from 'node:path'
 import { spawnSync } from 'node:child_process'
+import { normalizeAdditionalDirectories } from './workspace-roots.js'
 
 type AdvertisedModel = {
   modelId: string
@@ -181,7 +182,7 @@ export class PiAcpAgent implements ACPAgent {
 
   private async restoreSession(
     sessionId: string,
-    opts?: { cwd?: string; mcpServers?: LoadSessionRequest['mcpServers'] }
+    opts?: { cwd?: string; mcpServers?: LoadSessionRequest['mcpServers']; additionalDirectories?: string[] }
   ): Promise<PiAcpSession> {
     const existing = this.sessions.maybeGet(sessionId)
     if (existing) return existing
@@ -202,7 +203,8 @@ export class PiAcpAgent implements ACPAgent {
         proc = await PiRpcProcess.spawn({
           cwd,
           sessionPath: stored.sessionFile,
-          piCommand: process.env.PI_ACP_PI_COMMAND
+          piCommand: process.env.PI_ACP_PI_COMMAND,
+          additionalDirectories: opts?.additionalDirectories
         })
       } catch (e: any) {
         if (e?.name === 'PiRpcSpawnError') {
@@ -217,7 +219,8 @@ export class PiAcpAgent implements ACPAgent {
         mcpServers: opts?.mcpServers ?? [],
         conn: this.conn,
         proc,
-        fileCommands
+        fileCommands,
+        additionalDirectories: opts?.additionalDirectories
       })
 
       this.lastSessionCwd = cwd
@@ -268,7 +271,8 @@ export class PiAcpAgent implements ACPAgent {
           // Enables a native session picker in clients that support it.
           list: {},
           close: {},
-          delete: {}
+          delete: {},
+          additionalDirectories: {}
         }
       }
     }
@@ -278,6 +282,8 @@ export class PiAcpAgent implements ACPAgent {
     if (!isAbsolute(params.cwd)) {
       throw RequestError.invalidParams(`cwd must be an absolute path: ${params.cwd}`)
     }
+
+    const additionalDirectories = normalizeAdditionalDirectories(params.additionalDirectories, params.cwd)
 
     this.lastSessionCwd = params.cwd
 
@@ -290,7 +296,8 @@ export class PiAcpAgent implements ACPAgent {
       mcpServers: params.mcpServers,
       conn: this.conn,
       fileCommands,
-      piCommand: process.env.PI_ACP_PI_COMMAND
+      piCommand: process.env.PI_ACP_PI_COMMAND,
+      additionalDirectories
     })
 
     // Fetch state + models once (parallel) to reduce startup latency.
@@ -373,7 +380,8 @@ export class PiAcpAgent implements ACPAgent {
       : buildStartupInfo({
           cwd: params.cwd,
           fileCommands,
-          updateNotice
+          updateNotice,
+          additionalDirectories
         })
 
     if (preludeText) session.setStartupInfo(preludeText)
@@ -935,6 +943,8 @@ export class PiAcpAgent implements ACPAgent {
       throw RequestError.invalidParams(`cwd must be an absolute path: ${params.cwd}`)
     }
 
+    const additionalDirectories = normalizeAdditionalDirectories(params.additionalDirectories, params.cwd)
+
     // If the client is re-loading a session that is already active, tear down the existing
     // pi subprocess so we can start fresh and re-advertise commands reliably.
     // (Some clients may call session/load when restoring from history.)
@@ -950,7 +960,8 @@ export class PiAcpAgent implements ACPAgent {
     const enableSkillCommands = getEnableSkillCommands(params.cwd)
     const session = await this.restoreSession(params.sessionId, {
       cwd: params.cwd,
-      mcpServers: params.mcpServers
+      mcpServers: params.mcpServers,
+      additionalDirectories
     })
     const proc = session.proc
     let configuration: Awaited<ReturnType<typeof getSessionConfiguration>>
@@ -1498,6 +1509,7 @@ function buildStartupInfo(opts: {
   cwd: string
   fileCommands: ReturnType<typeof loadSlashCommands>
   updateNotice: string | null
+  additionalDirectories?: string[]
 }): string {
   void opts.fileCommands
 
@@ -1533,6 +1545,9 @@ function buildStartupInfo(opts: {
   const contextPath = join(opts.cwd, 'AGENTS.md')
   if (existsSync(contextPath)) contextItems.push(contextPath)
   addSection('Context', contextItems)
+
+  // Additional workspace roots (ACP additionalDirectories)
+  addSection('Additional workspace roots', opts.additionalDirectories ?? [])
 
   // Skills
   const skillsItems: string[] = []
