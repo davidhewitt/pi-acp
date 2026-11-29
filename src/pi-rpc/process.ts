@@ -64,11 +64,10 @@ type PiRpcResponse = {
 }
 
 type PiExtensionUiResponse =
-  | { id: string; value: string }
-  | { id: string; confirmed: boolean }
-  | { id: string; cancelled: true }
+  { id: string; value: string } | { id: string; confirmed: boolean } | { id: string; cancelled: true }
 
 export type PiRpcEvent = Record<string, unknown>
+export type PiPromptDisposition = 'handled' | 'queued' | 'started'
 
 /** Maximum wait for an auxiliary context-usage update. */
 export const SESSION_STATS_TIMEOUT_MS = 1_000
@@ -256,9 +255,13 @@ export class PiRpcProcess {
     return lines
   }
 
-  async prompt(message: string, images: unknown[] = []): Promise<void> {
+  async prompt(message: string, images: unknown[] = []): Promise<PiPromptDisposition | undefined> {
     const res = await this.request({ type: 'prompt', message, images })
     if (!res.success) throw new Error(`pi prompt failed: ${res.error ?? JSON.stringify(res.data)}`)
+
+    const data = res.data
+    const disposition = data && typeof data === 'object' && 'disposition' in data ? data.disposition : undefined
+    if (disposition === 'handled' || disposition === 'queued' || disposition === 'started') return disposition
   }
 
   async abort(): Promise<void> {

@@ -297,8 +297,7 @@ export class PiAcpSession {
   private currentToolCalls = new Map<string, 'pending' | 'in_progress'>()
 
   // pi can emit multiple `turn_end` and `agent_end` events for a single user prompt
-  // when retry, compaction, or queued continuations run. The session-level prompt
-  // completes only when `agent_settled` is emitted.
+  // when retry, compaction, or queued continuations run.
   private inAgentLoop = false
 
   // For ACP diff support: capture file contents before edit/write mutations,
@@ -519,13 +518,16 @@ export class PiAcpSession {
     await this.flushEmits()
   }
 
-  private async settleTurn(): Promise<void> {
+  private async settleTurn(turn = this.pendingTurn): Promise<void> {
+    if (!turn || this.pendingTurn !== turn) return
+
     // Ensure all updates derived from pi events (plus the final usage update) are
     // delivered before we resolve the ACP `session/prompt` request.
     await this.publishContextUsage()
+    if (this.pendingTurn !== turn) return
 
     const reason: StopReason = this.cancelRequested ? 'cancelled' : 'end_turn'
-    this.pendingTurn?.resolve(reason)
+    turn.resolve(reason)
     this.pendingTurn = null
     this.inAgentLoop = false
 
@@ -603,7 +605,8 @@ export class PiAcpSession {
     this.cancelRequested = false
     this.inAgentLoop = false
 
-    this.pendingTurn = { title: t.title, resolve: t.resolve, reject: t.reject }
+    const turn: PendingTurn = { title: t.title, resolve: t.resolve, reject: t.reject }
+    this.pendingTurn = turn
     void this.maybeAutoTitle(t.title)
 
     // Publish queue depth (0 because we're starting the turn now).
@@ -612,34 +615,35 @@ export class PiAcpSession {
       _meta: { piAcp: { queueDepth: this.turnQueue.length, running: true } }
     })
 
-    // Kick off pi, but completion is determined by pi events, not the RPC response.
-    // The prompt RPC only acknowledges acceptance; retry, compaction, or queued
-    // continuations may emit multiple `agent_end` events before `agent_settled`.
-    this.proc.prompt(t.message, t.images).catch(err => {
-      // If the subprocess errors before we get `agent_settled`, treat as error unless cancelled.
-      // Also ensure we flush any already-enqueued updates first.
-      void this.flushEmits().finally(() => {
+    // Handled prompts don't start an agent run. Other responses only acknowledge
+    // acceptance, so keep waiting for `agent_settled`.
+    void this.proc
+      .prompt(t.message, t.images)
+      .then(disposition => {
+        if (disposition === 'handled') return this.settleTurn(turn)
+      })
+      .catch(async err => {
+        await this.flushEmits()
+        if (this.pendingTurn !== turn) return
+
         // If this looks like an auth/config issue, surface AUTH_REQUIRED so clients can offer terminal login.
         const authErr = maybeAuthRequiredError(err)
         if (authErr) {
-          this.pendingTurn?.reject(authErr)
+          turn.reject(authErr)
         } else {
           const reason: StopReason = this.cancelRequested ? 'cancelled' : 'error'
-          this.pendingTurn?.resolve(reason)
+          turn.resolve(reason)
         }
 
         this.pendingTurn = null
         this.inAgentLoop = false
 
         // If the prompt failed, do not automatically proceed—pi may be unhealthy.
-        // But we still clear the queueDepth metadata.
         this.emit({
           sessionUpdate: 'session_info_update',
           _meta: { piAcp: { queueDepth: this.turnQueue.length, running: false } }
         })
       })
-      void err
-    })
   }
 
   private handlePiEvent(ev: PiRpcEvent) {
