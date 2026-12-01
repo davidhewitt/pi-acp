@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { RequestError } from '@agentclientprotocol/sdk'
 import { PiAcpSession } from '../../src/acp/session.js'
 import { FakeAgentSideConnection, FakePiRpcProcess, asAgentConn } from '../helpers/fakes.js'
 
@@ -690,6 +691,163 @@ test('PiAcpSession: prompt stays open through retry runs until agent_settled', a
   proc.emit({ type: 'agent_settled' })
   const reason = await p
   assert.equal(reason, 'end_turn')
+})
+
+test('PiAcpSession: rejects active and queued ACP prompts when the pi prompt command fails', async () => {
+  const conn = new FakeAgentSideConnection()
+  const proc = new FakePiRpcProcess()
+  const prompt = proc.prompt.bind(proc)
+  proc.prompt = async (message, attachments) => {
+    const disposition = await prompt(message, attachments)
+    if (message === 'hello') throw new Error('pi prompt failed: provider unavailable')
+    return disposition
+  }
+
+  const session = new PiAcpSession({
+    sessionId: 's1',
+    cwd: process.cwd(),
+    mcpServers: [],
+    proc: proc as any,
+    conn: asAgentConn(conn),
+    fileCommands: []
+  })
+
+  const rejectsPrompt = (message: string) =>
+    assert.rejects(session.prompt(message), (error: unknown) => {
+      assert.ok(error instanceof RequestError)
+      assert.equal(error.code, -32603)
+      assert.equal(error.message, 'Internal error: pi prompt failed: provider unavailable')
+      return true
+    })
+
+  await Promise.all([rejectsPrompt('hello'), rejectsPrompt('queued')])
+
+  const fresh = session.prompt('fresh')
+  proc.emit({ type: 'agent_settled' })
+  assert.equal(await fresh, 'end_turn')
+  assert.deepEqual(
+    proc.prompts.map(({ message }) => message),
+    ['hello', 'fresh']
+  )
+})
+
+test('PiAcpSession: cancellation wins over a pi prompt auth failure', async () => {
+  const conn = new FakeAgentSideConnection()
+  const proc = new FakePiRpcProcess()
+  let rejectPrompt!: (error: Error) => void
+  proc.prompt = () =>
+    new Promise<never>((_, reject) => {
+      rejectPrompt = reject
+    })
+
+  const session = new PiAcpSession({
+    sessionId: 's1',
+    cwd: process.cwd(),
+    mcpServers: [],
+    proc: proc as any,
+    conn: asAgentConn(conn),
+    fileCommands: []
+  })
+
+  const prompt = session.prompt('hello')
+  const cancel = session.cancel()
+  rejectPrompt(new Error('Authentication failed: HTTP 401'))
+
+  await cancel
+  assert.equal(await prompt, 'cancelled')
+})
+
+test('PiAcpSession: rejects the ACP prompt with the final assistant error', async () => {
+  const conn = new FakeAgentSideConnection()
+  const proc = new FakePiRpcProcess()
+
+  const session = new PiAcpSession({
+    sessionId: 's1',
+    cwd: process.cwd(),
+    mcpServers: [],
+    proc: proc as any,
+    conn: asAgentConn(conn),
+    fileCommands: []
+  })
+
+  const prompt = session.prompt('hello')
+  const rejected = assert.rejects(prompt, (error: unknown) => {
+    assert.ok(error instanceof RequestError)
+    assert.equal(error.code, -32603)
+    assert.equal(error.message, 'Internal error: Codex error: request failed (request ID: req-123)')
+    assert.deepEqual(error.data, { provider: 'openai-codex', model: 'gpt-5.6-sol' })
+    return true
+  })
+
+  proc.emit({
+    type: 'message_end',
+    message: {
+      role: 'assistant',
+      stopReason: 'error',
+      errorMessage: 'Codex error: request failed (request ID: req-123)',
+      provider: 'openai-codex',
+      model: 'gpt-5.6-sol'
+    }
+  })
+  proc.emit({ type: 'agent_end', messages: [], willRetry: false })
+  proc.emit({ type: 'agent_settled' })
+
+  await rejected
+  assert.equal(
+    conn.updates.some(
+      entry =>
+        entry.update.sessionUpdate === 'agent_message_chunk' &&
+        (entry.update as any).content?.text.includes('request failed')
+    ),
+    false
+  )
+})
+
+test('PiAcpSession: clears a failed attempt when a retry succeeds', async () => {
+  const conn = new FakeAgentSideConnection()
+  const proc = new FakePiRpcProcess()
+
+  const session = new PiAcpSession({
+    sessionId: 's1',
+    cwd: process.cwd(),
+    mcpServers: [],
+    proc: proc as any,
+    conn: asAgentConn(conn),
+    fileCommands: []
+  })
+
+  const prompt = session.prompt('hello')
+  proc.emit({
+    type: 'message_end',
+    message: { role: 'assistant', stopReason: 'error', errorMessage: 'temporary failure' }
+  })
+  proc.emit({
+    type: 'message_end',
+    message: { role: 'assistant', stopReason: 'stop' }
+  })
+  proc.emit({ type: 'agent_settled' })
+
+  assert.equal(await prompt, 'end_turn')
+})
+
+test('PiAcpSession: reports max_tokens when the final assistant message is truncated', async () => {
+  const conn = new FakeAgentSideConnection()
+  const proc = new FakePiRpcProcess()
+
+  const session = new PiAcpSession({
+    sessionId: 's1',
+    cwd: process.cwd(),
+    mcpServers: [],
+    proc: proc as any,
+    conn: asAgentConn(conn),
+    fileCommands: []
+  })
+
+  const prompt = session.prompt('hello')
+  proc.emit({ type: 'message_end', message: { role: 'assistant', stopReason: 'length' } })
+  proc.emit({ type: 'agent_settled' })
+
+  assert.equal(await prompt, 'max_tokens')
 })
 
 test('PiAcpSession: does not re-emit startup info on first prompt after it was already sent', async () => {

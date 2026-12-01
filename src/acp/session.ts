@@ -42,10 +42,11 @@ type SessionCreateParams = {
   piCommand?: string
 }
 
-export type StopReason = 'end_turn' | 'cancelled' | 'error'
+export type StopReason = 'end_turn' | 'cancelled' | 'max_tokens'
 
 type PendingTurn = {
   title?: string
+  outcome: StopReason | RequestError
   resolve: (reason: StopReason) => void
   reject: (err: unknown) => void
 }
@@ -430,10 +431,6 @@ export class PiAcpSession {
     await this.proc.abort()
   }
 
-  wasCancelRequested(): boolean {
-    return this.cancelRequested
-  }
-
   async setSessionName(name: string): Promise<void> {
     return this.enqueueTitleUpdate(async () => {
       await this.proc.setSessionName(name)
@@ -526,8 +523,9 @@ export class PiAcpSession {
     await this.publishContextUsage()
     if (this.pendingTurn !== turn) return
 
-    const reason: StopReason = this.cancelRequested ? 'cancelled' : 'end_turn'
-    turn.resolve(reason)
+    const outcome = this.cancelRequested ? 'cancelled' : turn.outcome
+    if (outcome instanceof RequestError) turn.reject(outcome)
+    else turn.resolve(outcome)
     this.pendingTurn = null
     this.inAgentLoop = false
 
@@ -605,7 +603,7 @@ export class PiAcpSession {
     this.cancelRequested = false
     this.inAgentLoop = false
 
-    const turn: PendingTurn = { title: t.title, resolve: t.resolve, reject: t.reject }
+    const turn: PendingTurn = { title: t.title, outcome: 'end_turn', resolve: t.resolve, reject: t.reject }
     this.pendingTurn = turn
     void this.maybeAutoTitle(t.title)
 
@@ -626,22 +624,24 @@ export class PiAcpSession {
         await this.flushEmits()
         if (this.pendingTurn !== turn) return
 
-        // If this looks like an auth/config issue, surface AUTH_REQUIRED so clients can offer terminal login.
-        const authErr = maybeAuthRequiredError(err)
-        if (authErr) {
-          turn.reject(authErr)
-        } else {
-          const reason: StopReason = this.cancelRequested ? 'cancelled' : 'error'
-          turn.resolve(reason)
-        }
+        const outcome = this.cancelRequested
+          ? 'cancelled'
+          : (maybeAuthRequiredError(err) ??
+            (err instanceof RequestError
+              ? err
+              : RequestError.internalError(undefined, err instanceof Error ? err.message : String(err))))
 
+        // Fail queued prompts rather than replaying them against a potentially unhealthy pi process.
+        for (const failed of [turn, ...this.turnQueue.splice(0)]) {
+          if (outcome instanceof RequestError) failed.reject(outcome)
+          else failed.resolve(outcome)
+        }
         this.pendingTurn = null
         this.inAgentLoop = false
 
-        // If the prompt failed, do not automatically proceed—pi may be unhealthy.
         this.emit({
           sessionUpdate: 'session_info_update',
-          _meta: { piAcp: { queueDepth: this.turnQueue.length, running: false } }
+          _meta: { piAcp: { queueDepth: 0, running: false } }
         })
       })
   }
@@ -653,6 +653,27 @@ export class PiAcpSession {
       case 'session_info_changed': {
         const name = (ev as { name?: unknown }).name
         if (typeof name === 'string' || name === undefined) this.publishTitle(name ?? null)
+        break
+      }
+
+      case 'message_end': {
+        const turn = this.pendingTurn
+        const message = ev.message as Record<string, unknown> | null | undefined
+        if (!turn || message?.role !== 'assistant') break
+
+        if (message.stopReason === 'error') {
+          turn.outcome = RequestError.internalError(
+            {
+              ...(typeof message.provider === 'string' && message.provider ? { provider: message.provider } : {}),
+              ...(typeof message.model === 'string' && message.model ? { model: message.model } : {})
+            },
+            typeof message.errorMessage === 'string' && message.errorMessage.trim()
+              ? message.errorMessage
+              : 'The model request failed.'
+          )
+        } else {
+          turn.outcome = message.stopReason === 'length' ? 'max_tokens' : 'end_turn'
+        }
         break
       }
 
