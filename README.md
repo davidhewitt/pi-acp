@@ -32,7 +32,8 @@ Expect some minor breaking changes.
   - `pi-acp` stores a small mapping file at `~/.pi/pi-acp/session-map.json` so `session/load` can reattach to a previous pi session file
 - Multi-workspace support (`sessionCapabilities.additionalDirectories`)
   - ACP clients can pass additional workspace roots on `session/new` / `session/load` (e.g. Zed multi-root workspaces)
-  - `cwd` stays the primary working directory; the additional roots are communicated to pi via `--append-system-prompt`, since pi has no native multi-root workspace concept
+  - `cwd` stays the primary working directory. The extra roots are included in pi's system prompt without replacing the user's `APPEND_SYSTEM.md`.
+  - `session/list` reports the last roots so clients can send them back on `session/load`.
 - Slash commands
   - Loads file-based slash commands compatible with pi’s conventions
   - Adds a small set of built-in commands for headless/editor usage

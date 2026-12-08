@@ -127,27 +127,29 @@ type SpawnParams = {
   piCommand?: string
   /** If set, pi will persist the session to this exact file (via `--session <path>`). */
   sessionPath?: string
-  /**
-   * Additional workspace roots (ACP `additionalDirectories`). Communicated to pi via
-   * `--append-system-prompt` since pi has no native multi-root workspace support.
-   */
   additionalDirectories?: readonly string[]
 }
 
-/**
- * Build the system-prompt text describing the session's workspace root set.
- * pi appends this to its system prompt so the model treats the additional
- * directories as part of the user's workspace.
- */
-export function buildWorkspaceRootsPrompt(cwd: string, dirs: readonly string[]): string {
-  return [
-    '<workspace_roots>',
+export function buildWorkspaceRootsExtension(cwd: string, dirs: readonly string[]): string {
+  const section = [
     `Primary working directory: ${cwd}`,
     "Additional workspace roots (also part of the user's workspace):",
     ...dirs.map(dir => `- ${dir}`),
-    '</workspace_roots>',
-    "The user's workspace spans the primary working directory and the additional workspace roots listed above. Treat files under the additional roots as part of the workspace: read, search, and edit them using absolute paths. Relative paths still resolve against the primary working directory."
+    'Use absolute paths to read, search, and edit files under the additional roots. Relative paths still resolve against the primary working directory.'
   ].join('\n')
+
+  return `const roots = ${JSON.stringify(section)}
+export default function (pi) {
+  pi.on('before_agent_start', event => {
+    const options = event.systemPromptOptions
+    if (options?.sections && options.forceSystemPrompt === undefined) {
+      options.sections.workspace_roots = roots
+      return
+    }
+    return { systemPrompt: event.systemPrompt + '\\n\\n<workspace_roots>\\n' + roots + '\\n</workspace_roots>' }
+  })
+}
+`
 }
 
 export class PiRpcProcess {
@@ -241,15 +243,7 @@ export class PiRpcProcess {
     const args = ['--mode', 'rpc', '--no-themes']
     if (params.sessionPath) args.push('--session', params.sessionPath)
 
-    // Pass a file to avoid putting multiline prompt text through the Windows launcher.
     let workspaceRootsDir: string | null = null
-    if (params.additionalDirectories?.length) {
-      workspaceRootsDir = mkdtempSync(join(tmpdir(), 'pi-acp-'))
-      const promptFile = join(workspaceRootsDir, 'workspace-roots.txt')
-      writeFileSync(promptFile, buildWorkspaceRootsPrompt(params.cwd, params.additionalDirectories), 'utf-8')
-      args.push('--append-system-prompt', promptFile)
-    }
-
     const removeWorkspaceRootsDir = () => {
       if (!workspaceRootsDir) return
       try {
@@ -262,20 +256,19 @@ export class PiRpcProcess {
 
     // Windows cmd launchers need shell escaping; direct executables use native argv.
     const start = shouldUseShellForPiCommand(cmd) ? crossSpawn : spawn
-    const child = start(cmd, args, {
-      cwd: params.cwd,
-      stdio: 'pipe',
-      env: process.env
-    }) as ChildProcessWithoutNullStreams
-
-    // Remove the temp file when the subprocess goes away; pi may re-read it on
-    // resource reloads, so it must live exactly as long as the process.
-    child.on('exit', removeWorkspaceRootsDir)
-    child.on('error', removeWorkspaceRootsDir)
-
-    // Ensure spawn failures (e.g. ENOENT when pi isn't installed) are surfaced as a
-    // deterministic error instead of later EPIPE/internal-error noise.
+    let child: ChildProcessWithoutNullStreams
     try {
+      // An explicit --append-system-prompt would disable Pi's APPEND_SYSTEM.md discovery.
+      if (params.additionalDirectories?.length) {
+        workspaceRootsDir = mkdtempSync(join(tmpdir(), 'pi-acp-'))
+        const extensionPath = join(workspaceRootsDir, 'workspace-roots.ts')
+        writeFileSync(extensionPath, buildWorkspaceRootsExtension(params.cwd, params.additionalDirectories), 'utf-8')
+        args.push('--extension', extensionPath)
+      }
+
+      child = start(cmd, args, { cwd: params.cwd, stdio: 'pipe', env: process.env }) as ChildProcessWithoutNullStreams
+      if (workspaceRootsDir) child.once('close', removeWorkspaceRootsDir)
+
       await new Promise<void>((resolve, reject) => {
         const onSpawn = () => {
           cleanup()

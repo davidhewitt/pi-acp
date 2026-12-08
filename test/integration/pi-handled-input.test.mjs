@@ -36,11 +36,12 @@ function deferred() {
   return { promise, resolve }
 }
 
-async function client(t, root, pi, entry, providerUrl, projectTrusted = false) {
+async function client(t, root, pi, entry, providerUrl, { projectTrusted = false, multiRoot = false } = {}) {
   const directory = await mkdtemp(join(root, 'case-'))
   const home = join(directory, 'home')
   const agent = join(directory, 'agent')
   const workspace = join(directory, 'workspace')
+  const extraRoot = join(directory, 'shared files')
   await Promise.all([
     mkdir(home),
     mkdir(join(agent, 'extensions'), { recursive: true }),
@@ -65,6 +66,11 @@ async function client(t, root, pi, entry, providerUrl, projectTrusted = false) {
     JSON.stringify({ defaultProvider: 'repro', defaultModel: 'repro-model' })
   )
   await writeFile(join(workspace, '.pi/settings.json'), '{}')
+  if (multiRoot) {
+    await mkdir(extraRoot)
+    await writeFile(join(agent, 'APPEND_SYSTEM.md'), 'Instructions from the user append file.')
+    await writeFile(join(workspace, '.pi/APPEND_SYSTEM.md'), 'Instructions from the project append file.')
+  }
   await mkdir(join(workspace, '.pi/extensions'))
   await writeFile(
     join(workspace, '.pi/extensions/trust.ts'),
@@ -151,8 +157,13 @@ async function client(t, root, pi, entry, providerUrl, projectTrusted = false) {
     clientCapabilities: {},
     clientInfo: { name: 'pi-regression', version: '1' }
   })
-  const { sessionId } = await request('session/new', { cwd: workspace, mcpServers: [] })
+  const { sessionId } = await request('session/new', {
+    cwd: workspace,
+    mcpServers: [],
+    additionalDirectories: multiRoot ? [extraRoot] : undefined
+  })
   return {
+    extraRoot,
     updates,
     permissions,
     setPermission(value) {
@@ -160,6 +171,14 @@ async function client(t, root, pi, entry, providerUrl, projectTrusted = false) {
     },
     prompt(text) {
       return request('session/prompt', { sessionId, prompt: [{ type: 'text', text }] })
+    },
+    async listedRoots() {
+      const { sessions } = await request('session/list', { cwd: workspace })
+      return sessions.find(session => session.sessionId === sessionId).additionalDirectories
+    },
+    async reopen(additionalDirectories) {
+      await request('session/close', { sessionId })
+      await request('session/load', { sessionId, cwd: workspace, mcpServers: [], additionalDirectories })
     }
   }
 }
@@ -190,10 +209,9 @@ test('real Pi 1.8.0 prompt completion over ACP', { timeout: 600_000 }, async t =
   let modelRequest = deferred()
   let releaseModel = deferred()
   const server = createServer(async (request, response) => {
-    for await (const _chunk of request) {
-      /* Drain the request before completing it. */
-    }
-    modelRequest.resolve()
+    const chunks = []
+    for await (const chunk of request) chunks.push(chunk)
+    modelRequest.resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')))
     await releaseModel.promise
     response.writeHead(200, { 'Content-Type': 'text/event-stream' })
     for (const [delta, finish_reason] of [
@@ -251,8 +269,42 @@ test('real Pi 1.8.0 prompt completion over ACP', { timeout: 600_000 }, async t =
     })
   }
   await t.test('trusted project loads its project extension', async t => {
-    const acp = await client(t, root, pi, entry, url, true)
+    const acp = await client(t, root, pi, entry, url, { projectTrusted: true })
     assert.equal((await acp.prompt('project-probe')).stopReason, 'end_turn')
     assert.ok(!acp.updates.some(update => update.content?.text?.includes('hello from local provider')))
+  })
+  async function requestSystemPrompt(acp) {
+    modelRequest = deferred()
+    releaseModel = deferred()
+    const result = acp.prompt('Reply with hello.')
+    const { messages } = await Promise.race([modelRequest.promise, result])
+    releaseModel.resolve()
+    assert.equal((await result).stopReason, 'end_turn')
+    assert.ok(messages, 'the prompt should reach the provider')
+    return messages
+      .filter(message => message.role === 'system' || message.role === 'developer')
+      .map(message => message.content)
+      .join('\n')
+  }
+
+  for (const projectTrusted of [true, false]) {
+    await t.test(`extra roots preserve the append file selected by Pi (trusted=${projectTrusted})`, async t => {
+      const acp = await client(t, root, pi, entry, url, { projectTrusted, multiRoot: true })
+      const prompt = await requestSystemPrompt(acp)
+      assert.ok(prompt.includes(acp.extraRoot))
+      assert.equal(prompt.includes('Instructions from the project append file.'), projectTrusted)
+      assert.equal(prompt.includes('Instructions from the user append file.'), !projectTrusted)
+    })
+  }
+  await t.test('extra roots round-trip through session history and clear when omitted', async t => {
+    const acp = await client(t, root, pi, entry, url, { multiRoot: true })
+    assert.ok((await requestSystemPrompt(acp)).includes(acp.extraRoot))
+    const listedRoots = await acp.listedRoots()
+    assert.deepEqual(listedRoots, [acp.extraRoot])
+    await acp.reopen(listedRoots)
+    assert.ok((await requestSystemPrompt(acp)).includes(acp.extraRoot))
+    await acp.reopen()
+    assert.deepEqual(await acp.listedRoots(), [])
+    assert.ok(!(await requestSystemPrompt(acp)).includes(acp.extraRoot))
   })
 })

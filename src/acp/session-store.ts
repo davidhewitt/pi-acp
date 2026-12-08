@@ -6,6 +6,7 @@ export type StoredSession = {
   sessionId: string
   cwd: string
   sessionFile: string
+  additionalDirectories?: string[]
   updatedAt: string
 }
 
@@ -48,12 +49,15 @@ export class SessionStore {
     return db.sessions[sessionId] ?? null
   }
 
-  upsert(entry: { sessionId: string; cwd: string; sessionFile: string }): void {
+  list(): StoredSession[] {
+    return Object.values(loadFile(this.path).sessions)
+  }
+
+  upsert(entry: Omit<StoredSession, 'updatedAt'>): void {
     const db = loadFile(this.path)
     db.sessions[entry.sessionId] = {
-      sessionId: entry.sessionId,
-      cwd: entry.cwd,
-      sessionFile: entry.sessionFile,
+      ...entry,
+      additionalDirectories: entry.additionalDirectories ?? db.sessions[entry.sessionId]?.additionalDirectories,
       updatedAt: new Date().toISOString()
     }
     saveFile(this.path, db)

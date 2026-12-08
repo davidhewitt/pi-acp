@@ -368,6 +368,14 @@ export class PiAcpAgent implements ACPAgent {
     }
     const { configOptions, models, modes } = configuration
 
+    if (additionalDirectories.length) {
+      const sessionFile =
+        typeof state?.sessionFile === 'string' ? state.sessionFile : this.store.get(session.sessionId)?.sessionFile
+      if (sessionFile) {
+        this.store.upsert({ sessionId: session.sessionId, cwd: params.cwd, sessionFile, additionalDirectories })
+      }
+    }
+
     const quietStartup = getQuietStartup(params.cwd)
     const updateNotice = buildUpdateNotice()
 
@@ -926,11 +934,13 @@ export class PiAcpAgent implements ACPAgent {
     const PAGE_SIZE = 50
     const page = filtered.slice(start, start + PAGE_SIZE)
 
+    const rootsById = new Map(this.store.list().map(s => [s.sessionId, s.additionalDirectories]))
     const sessions: SessionInfo[] = page.map(s => ({
       sessionId: s.sessionId,
       cwd: s.cwd,
       title: s.title,
-      updatedAt: s.updatedAt
+      updatedAt: s.updatedAt,
+      additionalDirectories: rootsById.get(s.sessionId)
     }))
 
     const nextCursor = start + PAGE_SIZE < filtered.length ? String(start + PAGE_SIZE) : null
@@ -948,6 +958,8 @@ export class PiAcpAgent implements ACPAgent {
     // If the client is re-loading a session that is already active, tear down the existing
     // pi subprocess so we can start fresh and re-advertise commands reliably.
     // (Some clients may call session/load when restoring from history.)
+    const restoring = this.restoringSessions.get(params.sessionId)
+    if (restoring) await restoring.catch(() => {})
     this.sessions.close(params.sessionId)
 
     this.lastSessionCwd = params.cwd
@@ -973,13 +985,6 @@ export class PiAcpAgent implements ACPAgent {
     }
     const { configOptions, models, modes } = configuration
     const fileCommands = loadSlashCommands(params.cwd)
-
-    // (Optional) ensure mapping stays fresh.
-    this.store.upsert({
-      sessionId: params.sessionId,
-      cwd: params.cwd,
-      sessionFile: stored.sessionFile
-    })
 
     // Replay full conversation history.
     const data = (await proc.getMessages()) as any
@@ -1088,6 +1093,13 @@ export class PiAcpAgent implements ACPAgent {
         })
       }
     }
+
+    this.store.upsert({
+      sessionId: params.sessionId,
+      cwd: params.cwd,
+      sessionFile: stored.sessionFile,
+      additionalDirectories
+    })
 
     const response = {
       configOptions,

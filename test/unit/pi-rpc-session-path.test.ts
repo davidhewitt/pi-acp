@@ -14,9 +14,9 @@ function writeFakePi(root: string): string {
       "const { appendFileSync, readFileSync } = require('node:fs')",
       "const readline = require('node:readline')",
       "const sessionPath = process.argv[process.argv.indexOf('--session') + 1]",
-      "const promptIndex = process.argv.indexOf('--append-system-prompt')",
-      "const prompt = promptIndex === -1 ? '' : readFileSync(process.argv[promptIndex + 1], 'utf8')",
-      "appendFileSync(sessionPath, 'started\\n' + prompt)",
+      "const extensionIndex = process.argv.indexOf('--extension')",
+      "const extension = extensionIndex === -1 ? '' : readFileSync(process.argv[extensionIndex + 1], 'utf8')",
+      "appendFileSync(sessionPath, 'started\\n' + extension)",
       "readline.createInterface({ input: process.stdin }).on('line', line => {",
       '  const command = JSON.parse(line)',
       "  process.stdout.write(JSON.stringify({ type: 'response', id: command.id, command: command.type, success: true, data: { sessionFile: sessionPath } }) + '\\n')",
@@ -59,8 +59,7 @@ test('PiRpcProcess passes distinct session paths intact to the pi launcher', asy
 
       assert.equal(readFileSync(first, 'utf8'), 'started\n')
       const secondContents = readFileSync(second, 'utf8')
-      assert.ok(secondContents.startsWith('started\n<workspace_roots>\n'))
-      assert.ok(secondContents.includes(`\n- ${sessionDir}\n`))
+      assert.ok(secondContents.includes(JSON.stringify(`- ${sessionDir}`).slice(1, -1)))
       assert.equal(existsSync(join(root, 'project')), false)
     }
   } finally {
@@ -93,7 +92,7 @@ test(
         additionalDirectories: [sessionDir]
       })
       proc.dispose()
-      assert.ok(readFileSync(sessionPath, 'utf8').includes(`\n- ${sessionDir}\n`))
+      assert.ok(readFileSync(sessionPath, 'utf8').includes(JSON.stringify(`- ${sessionDir}`).slice(1, -1)))
     } finally {
       Object.defineProperty(process, 'platform', { value: originalPlatform })
       await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
