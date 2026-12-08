@@ -167,6 +167,7 @@ Loaded from:
 - `/autocompact on|off|toggle` – toggle automatic compaction
 - `/export` – export the current session to HTML in the session `cwd`
 - `/session` – show session stats (tokens/messages/cost/session file)
+- `/trust` – trust the session’s working folder, trust its parent, or mark the folder untrusted. Confirming saves the decision in Pi’s `trust.json` (under `PI_CODING_AGENT_DIR`, or `~/.pi/agent` by default) and restarts Pi in the same chat, keeping its history and workspace roots. Trust only folders whose project extensions you’re willing to run; they can execute code as soon as Pi restarts.
 - `/name <name>` – set session display name
 - `/queue all|one-at-a-time` – set pi queue mode (unstable feature)
 - `/changelog` – print the installed pi changelog (best-effort)

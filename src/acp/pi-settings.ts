@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 function isObject(x: unknown): x is Record<string, unknown> {
   return Boolean(x) && typeof x === 'object' && !Array.isArray(x)
@@ -36,8 +37,15 @@ function getMergedSettings(cwd: string): Record<string, unknown> {
   return deepMerge(global, project)
 }
 
-export function getAgentDir(): string {
-  return process.env.PI_CODING_AGENT_DIR ? resolve(process.env.PI_CODING_AGENT_DIR) : join(homedir(), '.pi', 'agent')
+export function getAgentDir(baseDir = process.cwd()): string {
+  const configured = process.env.PI_CODING_AGENT_DIR
+  if (!configured) return join(homedir(), '.pi', 'agent')
+  if (configured === '~') return homedir()
+  if (configured.startsWith('~/') || (process.platform === 'win32' && configured.startsWith('~\\'))) {
+    return join(homedir(), configured.slice(2))
+  }
+  if (configured.startsWith('file://')) return fileURLToPath(configured)
+  return resolve(baseDir, configured)
 }
 
 /**

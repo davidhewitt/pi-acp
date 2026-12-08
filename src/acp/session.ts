@@ -9,7 +9,7 @@ import type {
   ToolKind
 } from '@agentclientprotocol/sdk'
 import { RequestError } from '@agentclientprotocol/sdk'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { isAbsolute, resolve as resolvePath } from 'node:path'
 import {
   PiRpcProcess,
@@ -45,6 +45,8 @@ type SessionCreateParams = {
 }
 
 export type StopReason = 'end_turn' | 'max_tokens' | 'cancelled'
+
+type RestartState = { sessionId: string; sessionFile: string; sessionName?: string; messageCount?: number }
 
 type PendingTurn = {
   modelStarted: boolean
@@ -309,9 +311,9 @@ export class PiAcpSession {
   private lastPublishedTitle: string | null | undefined
   private titleUpdateQueue: Promise<void> = Promise.resolve()
 
-  readonly proc: PiRpcProcess
+  private activeProc: PiRpcProcess
   private readonly conn: AgentSideConnection
-  private readonly fileCommands: FileSlashCommand[]
+  private fileCommands: FileSlashCommand[]
 
   // Used to map abort semantics to ACP stopReason.
   // Applies to the currently running turn.
@@ -358,13 +360,99 @@ export class PiAcpSession {
     this.cwd = opts.cwd
     this.mcpServers = opts.mcpServers
     this.additionalDirectories = opts.additionalDirectories ?? []
-    this.proc = opts.proc
+    this.activeProc = opts.proc
     this.conn = opts.conn
     this.fileCommands = opts.fileCommands ?? []
     this.initialTitlePending = opts.autoTitle ?? false
+    this.subscribeToProcess()
+  }
 
+  get proc(): PiRpcProcess {
+    return this.activeProc
+  }
+
+  private subscribeToProcess(): void {
     this.unsubscribeEvents = this.proc.onEvent(ev => this.handlePiEvent(ev))
     this.unsubscribeExit = this.proc.onExit?.(error => this.fail(error)) ?? (() => {})
+  }
+
+  async prepareRestart(): Promise<RestartState> {
+    const busy = () =>
+      RequestError.invalidParams('Wait for the current response to finish before changing project trust.')
+    if (this.pendingTurn) throw busy()
+    const state = (await this.proc.getState(5_000)) as
+      | (Partial<RestartState> & {
+          isStreaming?: boolean
+          isCompacting?: boolean
+        })
+      | null
+    if (this.pendingTurn || state?.isStreaming || state?.isCompacting) throw busy()
+    if (
+      typeof state?.sessionId !== 'string' ||
+      !state.sessionId ||
+      typeof state.sessionFile !== 'string' ||
+      !isAbsolute(state.sessionFile)
+    ) {
+      throw new Error('Cannot restart Pi without a session ID and file path.')
+    }
+    if (state.messageCount && !existsSync(state.sessionFile)) throw new Error('The Pi session file is missing.')
+    return {
+      sessionId: state.sessionId,
+      sessionFile: state.sessionFile,
+      sessionName: state.sessionName,
+      messageCount: state.messageCount
+    }
+  }
+
+  async restart(state: RestartState, fileCommands: FileSlashCommand[], piCommand?: string): Promise<string> {
+    const checkOpen = () => {
+      if (this.disposed) throw new Error('The session was closed.')
+    }
+    checkOpen()
+    this.unsubscribeEvents()
+    this.unsubscribeExit()
+
+    let next: PiRpcProcess | undefined
+    try {
+      await this.proc.shutdown()
+      checkOpen()
+      const sessionPath = existsSync(state.sessionFile) ? state.sessionFile : undefined
+      if (!sessionPath && state.messageCount) throw new Error('The Pi session file is missing.')
+
+      // Pi doesn't write the file until the first message. In that case, reuse the ID instead.
+      next = await PiRpcProcess.spawn({
+        cwd: this.cwd,
+        piCommand,
+        sessionPath,
+        sessionId: sessionPath ? undefined : state.sessionId,
+        additionalDirectories: this.additionalDirectories,
+        startupTimeoutMs: 30_000
+      })
+      checkOpen()
+      const restarted = (await next.getState(5_000)) as Partial<RestartState> | null
+      if (
+        restarted?.sessionId !== state.sessionId ||
+        typeof restarted.sessionFile !== 'string' ||
+        !isAbsolute(restarted.sessionFile)
+      ) {
+        throw new Error('Pi did not reopen the original session.')
+      }
+      if (!sessionPath && state.sessionName && restarted.sessionName !== state.sessionName) {
+        await next.setSessionName(state.sessionName, 5_000)
+      }
+      checkOpen()
+
+      this.activeProc = next
+      this.fileCommands = fileCommands
+      this.terminalError = null
+      this.cancelRequested = false
+      this.subscribeToProcess()
+      return restarted.sessionFile
+    } catch (error) {
+      next?.dispose()
+      this.fail(error instanceof Error ? error : new Error(String(error)))
+      throw error
+    }
   }
 
   dispose(): void {

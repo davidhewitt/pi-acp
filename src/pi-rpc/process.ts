@@ -28,6 +28,7 @@ const ANSI_ESCAPE_REGEX = new RegExp(
 
 const STDERR_TAIL_LINES = 10
 const STDERR_DRAIN_TIMEOUT_MS = 250
+const SHUTDOWN_TIMEOUT_MS = 2_000
 
 const delay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
 
@@ -88,7 +89,9 @@ type PiRpcResponse = {
 }
 
 type PiExtensionUiResponse =
-  { id: string; value: string } | { id: string; confirmed: boolean } | { id: string; cancelled: true }
+  | { id: string; value: string }
+  | { id: string; confirmed: boolean }
+  | { id: string; cancelled: true }
 
 export type PiRpcEvent = Record<string, unknown>
 
@@ -127,6 +130,8 @@ type SpawnParams = {
   piCommand?: string
   /** If set, pi will persist the session to this exact file (via `--session <path>`). */
   sessionPath?: string
+  sessionId?: string
+  startupTimeoutMs?: number
   additionalDirectories?: readonly string[]
 }
 
@@ -154,6 +159,7 @@ export default function (pi) {
 
 export class PiRpcProcess {
   private readonly child: ChildProcessWithoutNullStreams
+  private readonly closed: Promise<void>
   private readonly pending = new Map<string, { resolve: (v: PiRpcResponse) => void; reject: (e: unknown) => void }>()
   private eventHandlers: Array<(ev: PiRpcEvent) => void> = []
   private readonly preludeLines: string[] = []
@@ -163,6 +169,7 @@ export class PiRpcProcess {
 
   private constructor(child: ChildProcessWithoutNullStreams) {
     this.child = child
+    this.closed = new Promise<void>(resolve => child.once('close', resolve))
 
     // pi reports extension load failures and other diagnostics on stderr. Tag each line with
     // pi's pid so output from concurrent sessions stays apart in the host's log.
@@ -242,6 +249,7 @@ export class PiRpcProcess {
     // (e.g. MCP extensions, prompt templates for workflows).
     const args = ['--mode', 'rpc', '--no-themes']
     if (params.sessionPath) args.push('--session', params.sessionPath)
+    else if (params.sessionId) args.push('--session-id', params.sessionId)
 
     let workspaceRootsDir: string | null = null
     const removeWorkspaceRootsDir = () => {
@@ -305,20 +313,20 @@ export class PiRpcProcess {
 
     const proc = new PiRpcProcess(child)
 
-    // Best-effort handshake.
-    // Important: pi may emit a get_state response pointing at a sessionFile in a directory
-    // that is created lazily. Create the parent dir up-front to avoid later parse errors
-    // when we call commands like export_html.
+    // Create the parent dir up-front: Pi can report a session file it hasn't created yet.
     try {
-      const state = (await proc.getState()) as any
+      const state = (await proc.getState(params.startupTimeoutMs)) as { sessionFile?: unknown } | null
       const sessionFile = typeof state?.sessionFile === 'string' ? state.sessionFile : null
       if (sessionFile) {
         const { mkdirSync } = await import('node:fs')
         const { dirname } = await import('node:path')
         mkdirSync(dirname(sessionFile), { recursive: true })
       }
-    } catch {
-      // ignore for now
+    } catch (error) {
+      if (params.startupTimeoutMs !== undefined) {
+        await proc.shutdown().catch(() => proc.dispose())
+        throw error
+      }
     }
 
     return proc
@@ -359,6 +367,28 @@ export class PiRpcProcess {
     }
   }
 
+  async shutdown(): Promise<void> {
+    this.finish(new Error('pi process shutting down'))
+    this.child.stdin.end()
+    if (await this.waitForClose()) return
+    this.child.kill('SIGKILL')
+    if (!(await this.waitForClose())) throw new Error('Timed out waiting for Pi to exit.')
+  }
+
+  private async waitForClose(): Promise<boolean> {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      return await Promise.race([
+        this.closed.then(() => true),
+        new Promise<boolean>(resolve => {
+          timer = setTimeout(() => resolve(false), SHUTDOWN_TIMEOUT_MS)
+        })
+      ])
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
   /**
    * Human-readable stdout lines emitted before RPC NDJSON begins (e.g. Context/Skills/Extensions info).
    * Themes are typically noisy/less useful for ACP, so callers can filter as needed.
@@ -381,8 +411,8 @@ export class PiRpcProcess {
     if (!res.success) throw new Error(`pi abort failed: ${res.error ?? JSON.stringify(res.data)}`)
   }
 
-  async getState(): Promise<unknown> {
-    const res = await this.request({ type: 'get_state' })
+  async getState(timeoutMs?: number): Promise<unknown> {
+    const res = await this.request({ type: 'get_state' }, { timeoutMs })
     if (!res.success) throw new Error(`pi get_state failed: ${res.error ?? JSON.stringify(res.data)}`)
     return res.data
   }
@@ -447,8 +477,8 @@ export class PiRpcProcess {
     return (res.data ?? {}) as PiSessionStats
   }
 
-  async setSessionName(name: string): Promise<void> {
-    const res = await this.request({ type: 'set_session_name', name })
+  async setSessionName(name: string, timeoutMs?: number): Promise<void> {
+    const res = await this.request({ type: 'set_session_name', name }, { timeoutMs })
     if (!res.success) throw new Error(`pi set_session_name failed: ${res.error ?? JSON.stringify(res.data)}`)
   }
 

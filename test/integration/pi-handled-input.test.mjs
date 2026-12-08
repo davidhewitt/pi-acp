@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { spawn, execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { realpathSync } from 'node:fs'
-import { mkdtemp, mkdir, writeFile, rm, access } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, writeFile, rm, access } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve, isAbsolute } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -45,7 +45,7 @@ async function client(t, root, pi, entry, providerUrl, { projectTrusted = false,
   await Promise.all([
     mkdir(home),
     mkdir(join(agent, 'extensions'), { recursive: true }),
-    mkdir(join(workspace, '.pi'), { recursive: true })
+    mkdir(join(workspace, '.pi/prompts'), { recursive: true })
   ])
   await writeFile(join(agent, 'extensions/test.ts'), extension)
   await writeFile(
@@ -66,6 +66,7 @@ async function client(t, root, pi, entry, providerUrl, { projectTrusted = false,
     JSON.stringify({ defaultProvider: 'repro', defaultModel: 'repro-model' })
   )
   await writeFile(join(workspace, '.pi/settings.json'), '{}')
+  await writeFile(join(workspace, '.pi/prompts/project-only.md'), 'A project-only prompt template.')
   if (multiRoot) {
     await mkdir(extraRoot)
     await writeFile(join(agent, 'APPEND_SYSTEM.md'), 'Instructions from the user append file.')
@@ -125,7 +126,10 @@ async function client(t, root, pi, entry, providerUrl, { projectTrusted = false,
     if (frame.method === 'session/update') updates.push(frame.params.update)
     else if (frame.method === 'session/request_permission') {
       permissions.push(frame.params)
-      send({ id: frame.id, result: { outcome: { outcome: 'selected', optionId } } })
+      send({
+        id: frame.id,
+        result: { outcome: optionId === null ? { outcome: 'cancelled' } : { outcome: 'selected', optionId } }
+      })
     } else if (frame.id !== undefined && pending.has(frame.id)) {
       const request = pending.get(frame.id)
       pending.delete(frame.id)
@@ -163,6 +167,9 @@ async function client(t, root, pi, entry, providerUrl, { projectTrusted = false,
     additionalDirectories: multiRoot ? [extraRoot] : undefined
   })
   return {
+    sessionId,
+    workspace,
+    trustFile: join(agent, 'trust.json'),
     extraRoot,
     updates,
     permissions,
@@ -268,24 +275,107 @@ test('real Pi 1.8.0 prompt completion over ACP', { timeout: 600_000 }, async t =
       assert.ok(acp.updates.some(update => update.content?.text?.includes('hello from local provider')))
     })
   }
+  await t.test('/trust leaves an active model turn alone', async t => {
+    modelRequest = deferred()
+    releaseModel = deferred()
+    t.after(() => releaseModel.resolve())
+    const acp = await client(t, root, pi, entry, url)
+    const running = acp.prompt('Reply with hello.')
+    await modelRequest.promise
+    await assert.rejects(acp.prompt('/trust'), /Wait for the current response to finish/)
+    assert.equal(acp.permissions.length, 0)
+    releaseModel.resolve()
+    assert.equal((await running).stopReason, 'end_turn')
+  })
   await t.test('trusted project loads its project extension', async t => {
     const acp = await client(t, root, pi, entry, url, { projectTrusted: true })
     assert.equal((await acp.prompt('project-probe')).stopReason, 'end_turn')
     assert.ok(!acp.updates.some(update => update.content?.text?.includes('hello from local provider')))
   })
-  async function requestSystemPrompt(acp) {
+  async function requestMessages(acp, text = 'Reply with hello.') {
     modelRequest = deferred()
     releaseModel = deferred()
-    const result = acp.prompt('Reply with hello.')
+    const result = acp.prompt(text)
     const { messages } = await Promise.race([modelRequest.promise, result])
     releaseModel.resolve()
     assert.equal((await result).stopReason, 'end_turn')
     assert.ok(messages, 'the prompt should reach the provider')
     return messages
+  }
+
+  function systemPrompt(messages) {
+    return messages
       .filter(message => message.role === 'system' || message.role === 'developer')
       .map(message => message.content)
       .join('\n')
   }
+
+  const requestSystemPrompt = async acp => systemPrompt(await requestMessages(acp))
+
+  await t.test('/trust restarts Pi without losing history or workspace roots', async t => {
+    const acp = await client(t, root, pi, entry, url, { multiRoot: true })
+    const cwd = realpathSync(acp.workspace)
+    const parent = dirname(cwd)
+    const other = realpathSync(acp.extraRoot)
+    const readDecisions = async () => JSON.parse(await readFile(acp.trustFile, 'utf8'))
+    const advertised = () => acp.updates.findLast(update => update.availableCommands)?.availableCommands
+    const earlier = 'A prompt from before changing project trust.'
+    assert.ok(systemPrompt(await requestMessages(acp, earlier)).includes('Instructions from the user append file.'))
+    assert.ok(
+      advertised()?.some(command => command.name === 'trust' && command.description.includes('Pi project trust'))
+    )
+    assert.ok(!advertised()?.some(command => command.name === 'project-only'))
+
+    assert.equal((await acp.prompt('/trust unexpected')).stopReason, 'end_turn')
+    assert.equal(acp.permissions.length, 0)
+    acp.setPermission(null)
+    assert.equal((await acp.prompt('/trust')).stopReason, 'cancelled')
+    await assert.rejects(readDecisions, { code: 'ENOENT' })
+    assert.deepEqual(
+      acp.permissions[0].options.map(option => option.optionId),
+      ['trust', 'trust-parent', 'do-not-trust', 'cancel']
+    )
+    assert.ok(!acp.updates.some(update => update.content?.text?.includes('Pi restarted')))
+
+    await writeFile(acp.trustFile, JSON.stringify({ [other]: false }))
+    acp.setPermission('trust')
+    assert.equal((await acp.prompt('/trust')).stopReason, 'end_turn')
+    assert.deepEqual(await readDecisions(), { [other]: false, [cwd]: true })
+    assert.ok(advertised()?.some(command => command.name === 'project-only'))
+    const messagesAfterRestart = await requestMessages(acp)
+    assert.ok(
+      messagesAfterRestart.some(message => message.role === 'user' && JSON.stringify(message.content).includes(earlier))
+    )
+    assert.ok(systemPrompt(messagesAfterRestart).includes('Instructions from the project append file.'))
+    assert.ok(systemPrompt(messagesAfterRestart).includes(acp.extraRoot))
+    assert.deepEqual(await acp.listedRoots(), [acp.extraRoot])
+    assert.ok(
+      !acp.updates.some(update => update.sessionUpdate === 'user_message_chunk'),
+      'restart must not replay history to ACP'
+    )
+
+    acp.setPermission('do-not-trust')
+    assert.equal((await acp.prompt('/trust')).stopReason, 'end_turn')
+    assert.deepEqual(await readDecisions(), { [other]: false, [cwd]: false })
+    assert.ok(!advertised()?.some(command => command.name === 'project-only'))
+    assert.ok((await requestSystemPrompt(acp)).includes('Instructions from the user append file.'))
+
+    acp.setPermission('trust-parent')
+    assert.equal((await acp.prompt('/trust')).stopReason, 'end_turn')
+    assert.deepEqual(await readDecisions(), { [other]: false, [parent]: true })
+    assert.ok((await requestSystemPrompt(acp)).includes('Instructions from the project append file.'))
+  })
+
+  await t.test('/trust can restart a session before its first model prompt', async t => {
+    const acp = await client(t, root, pi, entry, url, { multiRoot: true })
+    acp.setPermission('trust')
+    assert.equal((await acp.prompt('/trust')).stopReason, 'end_turn')
+    assert.ok(acp.updates.some(update => update.content?.text?.includes('Pi restarted in this session.')))
+    assert.equal((await acp.prompt('/session')).stopReason, 'end_turn')
+    assert.ok(acp.updates.some(update => update.content?.text?.startsWith(`Session: ${acp.sessionId}`)))
+    assert.ok((await requestSystemPrompt(acp)).includes('Instructions from the project append file.'))
+    assert.deepEqual(await acp.listedRoots(), [acp.extraRoot])
+  })
 
   for (const projectTrusted of [true, false]) {
     await t.test(`extra roots preserve the append file selected by Pi (trusted=${projectTrusted})`, async t => {

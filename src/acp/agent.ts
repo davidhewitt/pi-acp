@@ -53,6 +53,7 @@ import type { AvailableCommand } from '@agentclientprotocol/sdk'
 import { join, dirname, basename } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { normalizeAdditionalDirectories } from './workspace-roots.js'
+import { promptProjectTrust } from './project-trust.js'
 
 type AdvertisedModel = {
   modelId: string
@@ -84,6 +85,10 @@ function builtinAvailableCommands(): AvailableCommand[] {
       description: 'Show session stats (messages, tokens, cost, session file)'
     },
     {
+      name: 'trust',
+      description: 'Save a Pi project trust decision and restart Pi in this session'
+    },
+    {
       name: 'name',
       description: 'Set session display name',
       input: { hint: '<name>' }
@@ -105,12 +110,11 @@ function builtinAvailableCommands(): AvailableCommand[] {
   ]
 }
 
-function mergeCommands(a: AvailableCommand[], b: AvailableCommand[]): AvailableCommand[] {
-  // Preserve order, de-dupe by name (first wins).
+function mergeCommands(discovered: AvailableCommand[], builtins: AvailableCommand[]): AvailableCommand[] {
   const out: AvailableCommand[] = []
   const seen = new Set<string>()
 
-  for (const c of [...a, ...b]) {
+  for (const c of [...builtins, ...discovered]) {
     if (seen.has(c.name)) continue
     seen.add(c.name)
     out.push(c)
@@ -127,8 +131,10 @@ export class PiAcpAgent implements ACPAgent {
   private readonly sessions = new SessionManager()
   private readonly store = new SessionStore()
   private readonly restoringSessions = new Map<string, Promise<PiAcpSession>>()
+  private readonly trustChanges = new Map<string, AbortController>()
 
   dispose(): void {
+    for (const change of this.trustChanges.values()) change.abort()
     this.sessions.disposeAll()
   }
 
@@ -180,10 +186,17 @@ export class PiAcpAgent implements ACPAgent {
     }
   }
 
+  private assertTrustChangeNotRunning(sessionId: string): void {
+    if (this.trustChanges.has(sessionId)) {
+      throw RequestError.invalidParams('Wait for the project trust change to finish.')
+    }
+  }
+
   private async restoreSession(
     sessionId: string,
     opts?: { cwd?: string; mcpServers?: LoadSessionRequest['mcpServers']; additionalDirectories?: string[] }
   ): Promise<PiAcpSession> {
+    this.assertTrustChangeNotRunning(sessionId)
     const existing = this.sessions.maybeGet(sessionId)
     if (existing) return existing
 
@@ -288,7 +301,6 @@ export class PiAcpAgent implements ACPAgent {
     this.lastSessionCwd = params.cwd
 
     const fileCommands = loadSlashCommands(params.cwd)
-    const enableSkillCommands = getEnableSkillCommands(params.cwd)
 
     // Pi doesn't support mcpServers, but we accept and store.
     const session = await this.sessions.create({
@@ -415,36 +427,8 @@ export class PiAcpAgent implements ACPAgent {
     // So we must send this *after* the session/new response has been delivered.
     setTimeout(() => {
       void (async () => {
-        // Publish real context usage now that the client knows the sessionId (clients ignore
-        // notifications for unknown sessions), so the window size is correct before the first prompt.
         await session.publishContextUsage()
-
-        try {
-          const pi = (await session.proc.getCommands()) as any
-          const { commands } = toAvailableCommandsFromPiGetCommands(pi, {
-            enableSkillCommands,
-            includeExtensionCommands: false
-          })
-
-          await this.conn.sessionUpdate({
-            sessionId: session.sessionId,
-            update: {
-              sessionUpdate: 'available_commands_update',
-              availableCommands: mergeCommands(commands, builtinAvailableCommands())
-            }
-          })
-          return
-        } catch {
-          // Fall back to file-based prompt templates (legacy behavior).
-        }
-
-        await this.conn.sessionUpdate({
-          sessionId: session.sessionId,
-          update: {
-            sessionUpdate: 'available_commands_update',
-            availableCommands: mergeCommands(toAvailableCommands(fileCommands), builtinAvailableCommands())
-          }
-        })
+        await this.publishAvailableCommands(session, fileCommands)
       })()
     }, 0)
 
@@ -465,8 +449,56 @@ export class PiAcpAgent implements ACPAgent {
     }
   }
 
+  private async publishAvailableCommands(
+    session: PiAcpSession,
+    fileCommands: ReturnType<typeof loadSlashCommands>
+  ): Promise<void> {
+    const proc = session.proc
+    let commands: AvailableCommand[]
+    try {
+      const data = await proc.getCommands()
+      commands = toAvailableCommandsFromPiGetCommands(data, {
+        enableSkillCommands: getEnableSkillCommands(session.cwd)
+      }).commands
+    } catch {
+      commands = toAvailableCommands(fileCommands)
+    }
+    if (session.proc !== proc || this.sessions.maybeGet(session.sessionId) !== session) return
+    await this.conn.sessionUpdate({
+      sessionId: session.sessionId,
+      update: {
+        sessionUpdate: 'available_commands_update',
+        availableCommands: mergeCommands(commands, builtinAvailableCommands())
+      }
+    })
+  }
+
+  private async changeProjectTrust(session: PiAcpSession): Promise<PromptResponse> {
+    const { sessionId, cwd, additionalDirectories } = session
+    const change = new AbortController()
+    this.trustChanges.set(sessionId, change)
+    try {
+      const state = await session.prepareRestart()
+      return await promptProjectTrust(this.conn, session, {
+        signal: change.signal,
+        restart: async () => {
+          const fileCommands = loadSlashCommands(cwd)
+          const sessionFile = await session.restart(state, fileCommands, process.env.PI_ACP_PI_COMMAND)
+          if (this.sessions.maybeGet(sessionId) !== session) return
+          this.store.upsert({ sessionId, cwd, sessionFile, additionalDirectories })
+          await emitConfigOptionsUpdate(this.conn, sessionId, session.proc).catch(() => {})
+          await session.publishContextUsage()
+          await this.publishAvailableCommands(session, fileCommands)
+        }
+      })
+    } finally {
+      this.trustChanges.delete(sessionId)
+    }
+  }
+
   private async runPrompt(params: PromptRequest): Promise<PromptResponse> {
     const session = await this.restoreSession(params.sessionId)
+    this.assertTrustChangeNotRunning(params.sessionId)
 
     const { message, images } = promptToPiMessage(params.prompt)
 
@@ -474,9 +506,23 @@ export class PiAcpAgent implements ACPAgent {
     // Note: file-based slash commands are expanded inside session.prompt().
     if (images.length === 0 && message.trimStart().startsWith('/')) {
       const trimmed = message.trim()
-      const space = trimmed.indexOf(' ')
+      const space = trimmed.search(/\s/)
       const cmd = space === -1 ? trimmed.slice(1) : trimmed.slice(1, space)
       const argsString = space === -1 ? '' : trimmed.slice(space + 1)
+
+      if (cmd === 'trust') {
+        if (!argsString.trim()) return this.changeProjectTrust(session)
+
+        await this.conn.sessionUpdate({
+          sessionId: session.sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'Usage: /trust (choose a decision in the permission dialog)' }
+          }
+        })
+        return { stopReason: 'end_turn' }
+      }
+
       const args = parseCommandArgs(argsString)
 
       if (cmd === 'compact') {
@@ -907,11 +953,17 @@ export class PiAcpAgent implements ACPAgent {
   }
 
   async closeSession(params: CloseSessionRequest): Promise<CloseSessionResponse> {
+    this.trustChanges.get(params.sessionId)?.abort()
     this.sessions.close(params.sessionId)
     return {}
   }
 
   async cancel(params: CancelNotification): Promise<void> {
+    const change = this.trustChanges.get(params.sessionId)
+    if (change) {
+      change.abort()
+      return
+    }
     const session = this.sessions.maybeGet(params.sessionId)
     if (!session) return
     await session.cancel()
@@ -960,6 +1012,7 @@ export class PiAcpAgent implements ACPAgent {
     // (Some clients may call session/load when restoring from history.)
     const restoring = this.restoringSessions.get(params.sessionId)
     if (restoring) await restoring.catch(() => {})
+    this.assertTrustChangeNotRunning(params.sessionId)
     this.sessions.close(params.sessionId)
 
     this.lastSessionCwd = params.cwd
@@ -969,7 +1022,6 @@ export class PiAcpAgent implements ACPAgent {
       throw RequestError.invalidParams(`Unknown sessionId: ${params.sessionId}`)
     }
 
-    const enableSkillCommands = getEnableSkillCommands(params.cwd)
     const session = await this.restoreSession(params.sessionId, {
       cwd: params.cwd,
       mcpServers: params.mcpServers,
@@ -1116,33 +1168,7 @@ export class PiAcpAgent implements ACPAgent {
     setTimeout(() => {
       void (async () => {
         await session.publishContextUsage()
-
-        try {
-          const pi = (await proc.getCommands()) as any
-          const { commands } = toAvailableCommandsFromPiGetCommands(pi, {
-            enableSkillCommands,
-            includeExtensionCommands: false
-          })
-
-          await this.conn.sessionUpdate({
-            sessionId: session.sessionId,
-            update: {
-              sessionUpdate: 'available_commands_update',
-              availableCommands: mergeCommands(commands, builtinAvailableCommands())
-            }
-          })
-          return
-        } catch {
-          // fall back
-        }
-
-        await this.conn.sessionUpdate({
-          sessionId: session.sessionId,
-          update: {
-            sessionUpdate: 'available_commands_update',
-            availableCommands: mergeCommands(toAvailableCommands(fileCommands), builtinAvailableCommands())
-          }
-        })
+        await this.publishAvailableCommands(session, fileCommands)
       })()
     }, 0)
 
@@ -1150,6 +1176,7 @@ export class PiAcpAgent implements ACPAgent {
   }
 
   async deleteSession(params: DeleteSessionRequest): Promise<DeleteSessionResponse> {
+    this.trustChanges.get(params.sessionId)?.abort()
     this.sessions.close(params.sessionId)
 
     const stored = this.store.get(params.sessionId)
