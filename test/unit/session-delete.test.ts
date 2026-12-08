@@ -1,13 +1,16 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, writeFileSync, mkdirSync, existsSync } from 'node:fs'
+import { mkdtempSync, writeFileSync, mkdirSync, existsSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PiAcpAgent } from '../../src/acp/agent.js'
-import { FakeAgentSideConnection, asAgentConn } from '../helpers/fakes.js'
+import { SessionManager } from '../../src/acp/session.js'
+import type { PiRpcProcess } from '../../src/pi-rpc/process.js'
+import { FakeAgentSideConnection, FakePiRpcProcess, asAgentConn } from '../helpers/fakes.js'
 
-test('PiAcpAgent: deleteSession removes stored session and session file', async () => {
+test('PiAcpAgent: deleteSession closes the live session before removing its file', async t => {
   const root = mkdtempSync(join(tmpdir(), 'pi-acp-delete-test-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
   const sessionsDir = join(root, 'sessions', '--tmp--delete-project--')
   const sessionFile = join(sessionsDir, '0000_delete_me.jsonl')
   mkdirSync(sessionsDir, { recursive: true })
@@ -25,6 +28,17 @@ test('PiAcpAgent: deleteSession removes stored session and session file', async 
 
   const storedSessionId = 'stored-session'
   const storeDeletes: string[] = []
+  const sessions = new SessionManager()
+  Object.assign(agent, { sessions })
+  const fileExistsAtDispose = t.mock.fn(() => existsSync(sessionFile))
+  const proc = Object.assign(new FakePiRpcProcess(), { dispose: fileExistsAtDispose })
+  sessions.getOrCreate(storedSessionId, {
+    cwd: root,
+    mcpServers: [],
+    conn: asAgentConn(conn),
+    proc: proc as unknown as PiRpcProcess
+  })
+  t.after(() => sessions.disposeAll())
 
   // Inject a SessionStore that tracks calls.
   ;(agent as any).store = {
@@ -42,6 +56,11 @@ test('PiAcpAgent: deleteSession removes stored session and session file', async 
     const response = await agent.deleteSession({ sessionId: storedSessionId } as any)
     assert.deepEqual(response, {})
     assert.deepEqual(storeDeletes, [storedSessionId])
+    assert.equal(sessions.maybeGet(storedSessionId), undefined)
+    assert.deepEqual(
+      fileExistsAtDispose.mock.calls.map(call => call.result),
+      [true]
+    )
     assert.equal(existsSync(sessionFile), false)
   } finally {
     if (oldEnv === undefined) delete process.env.PI_CODING_AGENT_DIR

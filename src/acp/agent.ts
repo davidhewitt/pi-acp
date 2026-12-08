@@ -1127,6 +1127,8 @@ export class PiAcpAgent implements ACPAgent {
   }
 
   async deleteSession(params: DeleteSessionRequest): Promise<DeleteSessionResponse> {
+    this.sessions.close(params.sessionId)
+
     const stored = this.store.get(params.sessionId)
     const piSession = findPiSession(params.sessionId)
 
